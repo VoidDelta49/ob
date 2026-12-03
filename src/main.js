@@ -6,7 +6,10 @@ import { createBallSet, ballIcon } from './balls.js';
 import { patchShadowFilter, setSurfaceQuality } from './surface.js';
 import { createPost, setAlbedoOutput } from './post.js';
 import { createCue } from './cue.js';
+import { createHands } from './hands.js';
+import { CW } from './table-geom.js';
 import { World, rackPositions, newLog, updateLog, cueGeometry } from './physics.js';
+import { RAIL_TOP } from './cuephys.js';
 import { Chalk, cueStrike, cueSpeedFor, minElevation, bridgeOptions, bridgeWobble, BRIDGES, armSpeedLimit, strokeError, tipPoint, TIP_R, MAX_TIP, muTip, miscueLimit } from './cuephys.js';
 import { EightBall, groupBalls } from './rules.js';
 import { planShot } from './ai.js';
@@ -113,6 +116,9 @@ for (let id = 0; id <= 15; id++) ballMeshes[id] = new THREE.Object3D();
 const HIDDEN = new THREE.Matrix4().makeScale(0, 0, 0);
 const cue = createCue();
 scene.add(cue);
+// floating hands: the bridge hand planted on the cloth / rail, the grip hand riding the butt through the stroke
+const hands = createHands();
+scene.add(hands.group);
 
 // foot spot sticker (the rack's apex goes here)
 const spotMark = new THREE.Mesh(new THREE.CircleGeometry(0.009, 24).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0xe9e4d6, roughness: 0.9 }));
@@ -1177,7 +1183,7 @@ function updateBalls(dt) {
 // Dirty rendering, the way old games skipped work: a snapshot of everything that moves on screen. The shadow maps
 // (3 lights x every caster, the costliest pass) are redrawn only when a shadow caster changed, and the whole frame is
 // skipped when nothing visible changed (menus, CPU thinking, a still aim): the canvas keeps showing the last image.
-const SHADOW_KEYS = 256 + 16 + 6;
+const SHADOW_KEYS = 256 + 16 + 6 + 2 * 18;
 const key = new Float32Array(SHADOW_KEYS + 16 + 1 + 1 + 3 + 1 + 4 + 3 * 7), lastKey = new Float32Array(key.length);
 function frameKey() {
   let k = 0;
@@ -1186,6 +1192,7 @@ function frameKey() {
   putAll(ballSet.instanceMatrix.array);
   cue.updateMatrix(); putAll(cue.matrix.elements); put(cue.visible); put(cue.userData.key());
   put(rackFrame.visible); rackFrame.position.toArray(key, k); k += 3;
+  for (const h of [hands.bridge, hands.grip]) { putAll(h.root.matrix.elements); put(h.root.visible); put(h.opacity); }
   camera.updateMatrixWorld(); putAll(camera.matrixWorld.elements); put(camera.fov * camera.aspect);
   put(rackFrame.material.opacity); put(cloth.color.r); put(cloth.color.g); put(cloth.color.b); put(lamp.visible);
   put(ghost.visible); ghost.position.toArray(key, k); k += 3;
@@ -1218,7 +1225,7 @@ function updateCue(dt) {
   if (!struck && cueS.wasStruck) cueS.shown = false;
   cueS.wasStruck = struck;
   cue.userData.setChalk(myChalk().mean() * 1.3);
-  if (!show) { cue.visible = cueS.shown = false; return; }
+  if (!show) { cue.visible = cueS.shown = false; hands.bridge.root.visible = hands.grip.root.visible = false; return; }
   if (!cueS.shown) { cueS.shown = true; cueS.pull = 0.45; cueS.fade = 0; }
   cue.visible = true;
   cueS.fade = Math.min(1, cueS.fade + dt * 4);
@@ -1266,7 +1273,34 @@ function updateCue(dt) {
   cue.userData.setOpacity(struck ? opacity : cueS.fade);
   cue.position.copy(pose.contact).addScaledVector(pose.back, 0.0015 + pull);
   cue.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), pose.back);
+  updateHands(pose, struck ? opacity : cueS.fade);
 }
+
+// The bridge hand stays where it was planted while the cue slides through it (it follows the pose, never the pull);
+// the grip hand holds the butt and travels with the stroke. No hand for the mechanical bridge.
+let handKey = '', handKind = 'closed';
+function updateHands(pose, opacity) {
+  const k = [pose.contact.x, pose.contact.y, pose.contact.z, pose.dx, pose.dz, pose.elev, bridge, humanTurn()].map((v) => (typeof v === 'number' ? v.toFixed(5) : v)).join();
+  if (k !== handKey) {
+    handKey = k;
+    // the CPU's bridge isn't set up through the UI: it takes the first one the position allows
+    const info = bridgeOptions(world, Math.atan2(pose.dz, pose.dx), pose.elev);
+    handKind = humanTurn() && info.allowed.includes(bridge) ? bridge : info.allowed[0];
+    if (handKind !== 'mech') {
+      const rail = handKind === 'rail';
+      const dist = rail ? info.tN - R + CW + 0.035 : clamp(info.len + 0.02, 0.14, 0.42);
+      hands.placeBridge(pose, handKind, dist, rail ? RAIL_TOP : 0);
+    }
+  }
+  hands.bridge.root.visible = handKind !== 'mech';
+  hands.grip.root.visible = true;
+  hands.placeGrip(cue.position, pose.back);
+  hands.bridge.setOpacity(opacity);
+  // the grip hand fades out rather than fill the screen when the camera is right next to it
+  const near = camera.position.distanceTo(tmpV2.setFromMatrixPosition(hands.grip.root.matrix));
+  hands.grip.setOpacity(opacity * clamp((near - 0.18) / 0.15, 0, 1));
+}
+const tmpV2 = new THREE.Vector3();
 
 // The bar shows what you hold while dragging, then drains in step with the cue's forward stroke.
 function updatePowerBar(dt) {
@@ -1338,6 +1372,7 @@ function drawStroke(dt) {
 }
 
 const tmpV = new THREE.Vector3(), lookV = new THREE.Vector3(), topPos = new THREE.Vector3(), upV = new THREE.Vector3();
+let debugFocus = null; // __pool.focus: orbit around a fixed point (tools/hands-shot.mjs)
 function updateCamera(dt) {
   const cb = world.ball(0);
   const focusTarget = tmpV.set(cb.active ? cb.x : 0, R, cb.active ? cb.z : 0);
@@ -1345,6 +1380,7 @@ function updateCamera(dt) {
   if (state === 'menu') { focusTarget.set(0, 0, 0); cam.yaw += dt * 0.06; }
   if (state === 'rack') { focusTarget.set(FOOT_X + 0.06, R, 0); cam.yaw = 0; cam.pitch = 1.05; cam.dist = camera.aspect < 1 ? 1.1 : 0.85; }
   if (state === 'stance') { cam.pitch = Math.max(0.2, elev + 0.17); cam.dist = 0.55; cam.yaw = aimYaw; }
+  if (debugFocus) focusTarget.copy(debugFocus);
   const k = 1 - Math.exp(-dt * 7);
   const kYaw = ((state === 'aim' || state === 'stance') && (dragging || fineDrag !== null)) || state === 'ai' || state === 'stance' ? 1 - Math.exp(-dt * 30) : k;
   camS.yaw += wrapAngle(cam.yaw - camS.yaw) * kYaw;
@@ -1481,6 +1517,8 @@ window.__pool = {
   setCam: (yaw, pitch, dist) => { cam.yaw = camS.yaw = yaw; cam.pitch = camS.pitch = pitch; cam.dist = camS.dist = dist; }, toggleTop,
   // realism helpers: chalk the tip fully, place the tip / butt, get down, strike with a given cue speed and drift
   chalkFull: () => { for (const c of chalks) c.fill(1); chalkedOnce = [true, true]; chalkUI = null; ui.chalkOv.classList.add('hidden'); },
+  set focus(p) { debugFocus = p ? new THREE.Vector3(...p) : null; if (p) camS.focus.copy(debugFocus); },
+  setBridge: (k) => { bridgePref = k; refreshCueSetup(true); },
   setTip: (a, b) => { tip.a = a; tip.b = b; refreshCueSetup(true); }, setElev: (e) => { elevUser = e; refreshCueSetup(true); },
   stance: enterStance, stroke: (vCue, lateral = 0, back = 0.15) => { if (state !== 'stance') enterStance(); if (state === 'stance') humanStrike(vCue, lateral, back); },
   quickRack: () => { if (rack) { rack.apex = [0, 0]; rack.gap = 0.0001; rack.loose = 0.0001; layoutRack(); rack.phase = 'lift'; ui.actBtn.classList.add('hidden'); rackLifted(0, -innerHeight * 0.3, 400); } },
